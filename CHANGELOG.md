@@ -1,5 +1,14 @@
 # Changes in the RISC OS port of VCMI
 
+## 1.7.5-riscos3 (2026-12-22)
+- An update to riscos2: the same program as 1.7.5-riscos12test.
+  - MWC (other cores): with MWC loaded on a Raspberry Pi 4 or an ARMX6, the
+    computer players think on the worker cores and their loops are shared
+    between all the cores; without MWC everything runs on one core as
+    before. `VCMI$MWC 0` and `VCMI$MWCLoops 0` turn it off (see !Help).
+  - Built with riscos-crossdev 1.18 (UnixLib 5.0.3.16) and the riscos-mesa
+    20.3.5-17 release (riscos2 used its test build 17e).
+
 ## 1.7.5-riscos12test (not released)
 - MWC (other cores): with MWC loaded (Raspberry Pi 4, ARMX6), the
   computer players think on the worker cores, and VCMI's parallel loops
