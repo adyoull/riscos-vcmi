@@ -67,6 +67,17 @@ the game's System Options; faster hero and enemy speeds in the
 Adventure Options; and switching off Map animations, Terrain animations
 and Town animations (Adventure Map options).
 
+Other cores (MWC)
+-----------------
+On a Raspberry Pi 4 or an ARMX6 with MWC loaded (!Cores), the computer
+players think on the other cores: their turns are quicker, and the game
+on core 0 stays smooth while they think. The vcmilog's first lines say
+what VCMI uses ("MWC 1.18: the computer players' threads and parallel
+loops on 3 worker cores"). VCMI doesn't need MWC: without it, everything
+runs on one core as before. To keep VCMI on one core with MWC loaded,
+*Set VCMI$MWC 0 before starting it (or in !Run); to share only the
+computer players' threads, not their loops, *Set VCMI$MWCLoops 0.
+
 Not in this port (yet)
 ----------------------
 - The films (intro, and the ones in towns and campaigns).

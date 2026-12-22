@@ -22,6 +22,9 @@ GitHub in riscos-crossdev's container image on every push (BUILDING.md).
 - `.riscos-deps`, `.github/workflows/`, `ci/`: the GitHub build and the daily
   check for new riscos-crossdev / riscos-mesa releases.
 - `tests/`: host tests of the TBB stand-in, the presenter and the sound feeding.
+  The TBB stand-in also uses MWC's worker cores when MWC is loaded (the
+  computer players' threads and parallel loops), and runs on one core
+  without it.
 - `app/!VCMI`: `!Run`, `!Boot`, `!Help`, the data folder's ReadMe.
 - `tools/gogimport/!GOGImport`: a desktop tool that unpacks the game's
   files from the GOG.com installer on RISC OS (drag the installer onto it).

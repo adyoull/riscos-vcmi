@@ -21,6 +21,15 @@ If "<VCMI$Data>"="" Then Set VCMI$Data <VCMI$Dir>.H3data
 RMEnsure PThreadTicker 0.01 IfThere System:Modules.PThrTicker Then RMLoad System:Modules.PThrTicker
 RMEnsure PThreadTicker 0.01 RMLoad <VCMI$Dir>.PThrTicker
 
+| --- Other cores (MWC) ------------------------------------------------
+| With MWC loaded (!Cores, Raspberry Pi 4 or ARMX6), the computer players
+| think on the other cores, and their loops are shared between them. VCMI
+| doesn't need MWC: without it everything runs on one core as before.
+| To keep VCMI on one core with MWC loaded, remove the | from the next
+| line; to keep only the loops on one core, from the one after.
+| Set VCMI$MWC 0
+| Set VCMI$MWCLoops 0
+
 | --- Sound ------------------------------------------------------------
 | Sound goes through SharedSoundBuffer, StreamManager and SharedSound
 | (in !System), mixed with other programs' sound. SharedSound is part of

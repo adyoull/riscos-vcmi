@@ -1,5 +1,41 @@
 # Changes in the RISC OS port of VCMI
 
+## 1.7.5-riscos12test (not released)
+- MWC (other cores): with MWC loaded (Raspberry Pi 4, ARMX6), the
+  computer players think on the worker cores, and VCMI's parallel loops
+  (the AI's path-finding and object scans, some image loops) are shared
+  between the calling thread and a helper thread on each worker core.
+  Core 0 keeps the desktop, the game's screen, its server and the sound.
+  - The TBB stand-in (`riscos/tbb/tbbshim.h`) does it: its task threads ask
+    for the worker cores (`pthread_attr_setmwc_np`), and `parallel_for`
+    hands its pieces to a team of helpers ("VCMI loops N");
+    `max_concurrency()` and `current_thread_index()` say so, as oneTBB's do.
+    A loop inside a piece runs serially; an exception in a piece reaches
+    the caller.
+  - Without MWC nothing changes: everything runs on core 0 as before
+    (MWC's rule). `VCMI$MWC 0` keeps VCMI on one core with MWC loaded;
+    `VCMI$MWCLoops 0` keeps the loops on one core. No `RMEnsure MWC`.
+  - The sound feeder thread stays on core 0 even with `UnixLib$MWC` set, and
+    the AI's loops no longer top the sound up from a worker core (every SWI
+    there goes back to core 0, which feeds it anyway).
+  - Thread names (`pthread_setname_np`, new in UnixLib) show in !Cores and
+    `*MWCInfo`: "makingTurn", "VCMI loops 1", "VCMI tasks 2", "VCMI sound".
+  - The log says what VCMI uses: "MWC 1.18: the computer players' threads
+    and parallel loops on 3 worker cores", or why not.
+  - `concurrent_vector` now takes its lock for element access and size too,
+    as threads truly run at once.
+  - tests/tbbshim: also built as with MWC (`-DTEAM`: 3 helpers), with
+    ThreadSanitizer and ASan/UBSan: thread indices, per-thread results,
+    nested loops, exceptions, several callers at once, no sound calls from
+    worker cores. Three mutations caught. `tests/tbbshim/build-riscos.sh`
+    builds the same test for RISC OS; on a Pi 4 with MWC 1.18 it passes with
+    MWC, with `VCMI$MWCLoops 0` and with `VCMI$MWC 0`: a heavy loop took
+    55 ms on 4 cores against 212 ms on core 0, and a task thread ran on a
+    worker core.
+- Built with riscos-crossdev 1.18 (UnixLib 5.0.3.16, which has MWC's
+  thread calls and thread names), in place of 1.8.2 (UnixLib 5.0.3.3); the
+  libraries in work/stage are rebuilt with it.
+
 ## 1.7.5-riscos11test (not released)
 - Built with the riscos-mesa 20.3.5-17 release (riscos2 used its test build
   17e). For the overlay ("Scale with the overlay"), each overlay buffer is now

@@ -1,5 +1,7 @@
-// Host test of riscos/tbb (the oneTBB stand-in). Built twice by run.sh:
-// with ThreadSanitizer and with AddressSanitizer + UBSan.
+// Host test of riscos/tbb (the oneTBB stand-in). Built four times by
+// run.sh: with ThreadSanitizer and with AddressSanitizer + UBSan, each as on
+// one core and with -DTEAM (as with MWC: 3 helper threads for parallel_for,
+// task threads on "worker cores").
 #include <tbb/parallel_for.h>
 #include <tbb/parallel_reduce.h>
 #include <tbb/parallel_invoke.h>
@@ -43,8 +45,42 @@ public:
 };
 
 // the RISC OS progress hook (riscos/riscos_progress.h), counted
-static int progressCalls = 0;
-extern "C" void riscos_progress_hook(void) { progressCalls++; }
+static std::atomic<int> progressCalls{0};
+static std::atomic<int> progressOnWorker{0};
+extern "C" void riscos_progress_hook(void) { progressCalls++; if(tbb::detail::onWorkerCore) progressOnWorker++; }
+
+#if defined(RISCOS_MWC)
+// On RISC OS (build-riscos.sh): as riscos_platform.cpp decides, from MWC's
+// variables and VCMI$MWC / VCMI$MWCLoops. Run it with MWC loaded and not.
+#include <cstdlib>
+#include <cstring>
+#include <kernel.h>
+#include <swis.h>
+static int envInt(const char * n) { const char * v = std::getenv(n); return (v && *v) ? std::atoi(v) : -1; }
+static int mwcWorkers() { int c = envInt("MWC$Cores"); if(envInt("MWC$Level") < 0 || envInt("VCMI$MWC") == 0 || c < 2) return 0; return c - 1; }
+extern "C" int riscos_mwc_pool(void) { return mwcWorkers() > 0; }
+extern "C" int riscos_mwc_loop_threads(void) { return envInt("VCMI$MWCLoops") == 0 ? 0 : mwcWorkers(); }
+static int expectedConcurrency() { return 1 + riscos_mwc_loop_threads(); }
+#define TEAM_IF_MWC (riscos_mwc_pool() != 0)
+// the core this thread runs on (0: core 0), from MWC; -1 without MWC
+static int currentCore()
+{
+	static int swi = [] { _kernel_swi_regs r; r.r[1] = reinterpret_cast<int>("MWC_CurrentCore");
+		return _kernel_swi(OS_SWINumberFromString, &r, &r) ? -1 : r.r[0]; }();
+	if(swi < 0) return -1;
+	_kernel_swi_regs r;
+	return _kernel_swi(swi, &r, &r) ? -1 : r.r[0];
+}
+#elif defined(TEAM)
+// as riscos_platform.cpp says with MWC loaded (3 worker cores)
+extern "C" int riscos_mwc_pool(void) { return 1; }
+extern "C" int riscos_mwc_loop_threads(void) { return 3; }
+static int expectedConcurrency() { return 4; }
+#define TEAM_IF_MWC true
+#else
+static int expectedConcurrency() { return 1; }
+#define TEAM_IF_MWC false
+#endif
 
 static void loops()
 {
@@ -66,7 +102,7 @@ static void loops()
 		for(size_t g : {1u, 3u, 10u, 2000u})
 		{
 			std::vector<int> seen(n, 0);
-			int pieces = 0, small = 0;
+			std::atomic<int> pieces{0}, small{0};
 			int before = progressCalls;
 			tbb::parallel_for(tbb::blocked_range<size_t>(0, n, g), [&](const tbb::blocked_range<size_t> & r) {
 				pieces++;
@@ -78,12 +114,18 @@ static void loops()
 			CHECK(once);
 			CHECK(pieces >= 1 && pieces <= 16);
 			CHECK(small == 0);
-			CHECK(progressCalls - before == pieces);
+			if(expectedConcurrency() > 1)
+				CHECK(progressCalls - before <= pieces); // after the caller's own pieces only
+			else
+				CHECK(progressCalls - before == pieces);
 		}
 	{
 		int before = progressCalls;
 		tbb::parallel_for(0, 640, [&](int) {});
-		CHECK(progressCalls - before == 10); // every 64th index
+		if(expectedConcurrency() > 1)
+			CHECK(progressCalls - before <= 16);
+		else
+			CHECK(progressCalls - before == 10); // every 64th index
 	}
 
 	int cells = 0;
@@ -107,6 +149,103 @@ static void loops()
 }
 
 // Four tasks that each wait until all four have started: needs 4 workers at once.
+// What only the team (MWC) changes; checked both ways.
+static void team()
+{
+	CHECK(tbb::this_task_arena::max_concurrency() == expectedConcurrency());
+	CHECK(tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism) == std::size_t(expectedConcurrency()));
+
+	// AINodeStorage::calculateHeroChain: a result list per thread index
+	const int maxConcurrency = tbb::this_task_arena::max_concurrency();
+	std::vector<std::vector<int>> results(maxConcurrency);
+	std::atomic<int> badIndex{0};
+	tbb::parallel_for(tbb::blocked_range<size_t>(0, 5000, 10), [&](const tbb::blocked_range<size_t> & r) {
+		int t = tbb::this_task_arena::current_thread_index();
+		if(t < 0 || t >= maxConcurrency) { badIndex++; return; }
+		for(size_t i = r.begin(); i != r.end(); ++i) results[t].push_back(int(i));
+	});
+	CHECK(badIndex == 0);
+	long sum = 0; size_t count = 0;
+	for(auto & v : results) { count += v.size(); for(int x : v) sum += x; }
+	CHECK(count == 5000 && sum == 4999L * 5000 / 2);
+
+	// a parallel_for inside a piece runs serially, in that piece's thread
+	std::atomic<int> inner{0}, innerOtherThread{0};
+	tbb::parallel_for(tbb::blocked_range<int>(0, 8), [&](const tbb::blocked_range<int> & r) {
+		for(int i = r.begin(); i < r.end(); ++i)
+		{
+			int me = tbb::this_task_arena::current_thread_index();
+			tbb::parallel_for(0, 100, [&](int) { inner++; if(tbb::this_task_arena::current_thread_index() != me) innerOtherThread++; });
+		}
+	});
+	CHECK(inner == 800 && innerOtherThread == 0);
+
+	// an exception in any piece reaches the caller; the loop still finishes
+	bool thrown = false;
+	try {
+		tbb::parallel_for(tbb::blocked_range<int>(0, 64), [&](const tbb::blocked_range<int> & r) {
+			if(r.begin() <= 37 && 37 < r.end()) throw std::runtime_error("piece");
+		});
+	} catch(const std::runtime_error &) { thrown = true; }
+	CHECK(thrown);
+	thrown = false;
+	try { tbb::parallel_for(0, 1000, [&](int i) { if(i == 999) throw 5; }); } catch(int) { thrown = true; }
+	CHECK(thrown);
+
+	// several threads at once (the AI's and the client's loops)
+	std::vector<std::thread> ts;
+	std::atomic<long> total{0};
+	for(int t = 0; t < 4; ++t)
+		ts.emplace_back([&] {
+			for(int k = 0; k < 50; ++k)
+				tbb::parallel_for(tbb::blocked_range<int>(0, 1000), [&](const tbb::blocked_range<int> & r) {
+					long s = 0; for(int i = r.begin(); i < r.end(); ++i) s += i; total += s; });
+		});
+	for(auto & t : ts) t.join();
+	CHECK(total == 4L * 50 * (999L * 1000 / 2));
+
+	// task threads: on a worker core with MWC, and then not the sound's hook
+	std::atomic<int> onWorker{-1};
+	int hookOnWorkerBefore = progressOnWorker;
+	{
+		AsyncRunner runner;
+		runner.run([&] {
+			onWorker = tbb::detail::onWorkerCore ? 1 : 0;
+			tbb::parallel_for(tbb::blocked_range<int>(0, 100), [](const tbb::blocked_range<int> &) {});
+		});
+	}
+	CHECK(onWorker == (TEAM_IF_MWC ? 1 : 0));
+	CHECK(progressOnWorker == hookOnWorkerBefore); // never from a worker core
+	CHECK(tbb::this_task_arena::current_thread_index() == 0);
+}
+
+#ifdef RISCOS_MWC
+// On the machine: which cores the pieces and a task ran on, and how long a
+// heavy loop takes (compare a run with VCMI$MWC 0).
+static void cores()
+{
+	std::atomic<unsigned> seen{0};
+	std::atomic<int> taskCore{-2};
+	auto heavy = [&](const tbb::blocked_range<int> & r) {
+		int c = currentCore(); if(c >= 0 && c < 32) seen |= 1u << c;
+		volatile double x = 0; for(int i = r.begin(); i < r.end(); ++i) for(int k = 0; k < 2000; ++k) x = x + double(i % 7) * 1.0000001;
+	};
+	auto t0 = std::chrono::steady_clock::now();
+	tbb::parallel_for(tbb::blocked_range<int>(0, 16000), heavy);
+	auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+	{ AsyncRunner runner; runner.run([&] { taskCore = currentCore(); }); }
+	std::printf("MWC workers %d, loop helpers %d: heavy loop %lld ms; pieces ran on cores mask %x; a task ran on core %d; main thread on core %d\n",
+		mwcWorkers(), riscos_mwc_loop_threads(), (long long)ms, seen.load(), taskCore.load(), currentCore());
+	if(riscos_mwc_pool())
+	{
+		CHECK(taskCore >= 1);                       // a task thread on a worker core
+		if(riscos_mwc_loop_threads() > 0) CHECK((seen & ~1u) != 0);  // pieces on worker cores too
+	}
+	else
+		CHECK(taskCore <= 0 && seen <= 1u);         // all on core 0 (or no MWC: -1)
+}
+#endif
+
 static void blockingWorkers()
 {
 	std::mutex m; std::condition_variable cv; int started = 0;
@@ -218,6 +357,10 @@ static void containers()
 int main()
 {
 	loops();
+	team();
+#ifdef RISCOS_MWC
+	cores();
+#endif
 	blockingWorkers();
 	moreBlockedThanWorkers();
 	nestedSubmit();

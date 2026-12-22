@@ -1,0 +1,565 @@
+From cbd1fa351956a32353de76af4737720da4e37eac Mon Sep 17 00:00:00 2001
+From: Andrew Youll <adyoull@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:06:24 +0000
+Subject: [PATCH] RISC OS: MWC, the computer players on the other cores
+
+With MWC loaded and VCMI$MWC not 0, the TBB stand-in's task threads (the
+computer players' turns, background jobs) ask for MWC's worker cores, and
+parallel_for shares its pieces between the calling thread and a team of
+helper threads on the worker cores (unless VCMI$MWCLoops is 0).
+max_concurrency() is the team plus one and current_thread_index() numbers
+the threads, as oneTBB's do. A parallel_for inside a piece runs serially;
+an exception in a piece reaches the caller. Without MWC nothing changes.
+
+The progress hook (the sound) is not called from worker cores; the sound
+feeder thread is made with pthread_create and stays on core 0 even with
+UnixLib$MWC set. Threads are named (pthread_setname_np) for !Cores and
+*MWCInfo. concurrent_vector locks element access and size too. The log
+says what VCMI uses.
+---
+ clientapp/EntryPoint.cpp   |   1 +
+ lib/CThreadHelper.cpp      |  10 +-
+ riscos/riscos_platform.cpp |  64 ++++++++++
+ riscos/riscos_platform.h   |   8 ++
+ riscos/riscos_sound.cpp    |  34 +++--
+ riscos/tbb/tbbshim.h       | 248 +++++++++++++++++++++++++++++++++----
+ 6 files changed, 328 insertions(+), 37 deletions(-)
+
+diff --git a/clientapp/EntryPoint.cpp b/clientapp/EntryPoint.cpp
+index efe1629..d604c78 100644
+--- a/clientapp/EntryPoint.cpp
++++ b/clientapp/EntryPoint.cpp
+@@ -242,6 +242,7 @@ int main(int argc, char * argv[])
+ 	// !Run sets VCMI$RunAt to <Sys$Time>: how long the program took to load
+ 	if(const char * runAt = std::getenv("VCMI$RunAt"))
+ 		logGlobal->info("!Run started at %s", runAt);
++	logGlobal->info("%s", riscos::mwcDescription());
+ #endif
+ 
+ 	// Init filesystem and settings
+diff --git a/lib/CThreadHelper.cpp b/lib/CThreadHelper.cpp
+index d2e2f2f..ee881cf 100644
+--- a/lib/CThreadHelper.cpp
++++ b/lib/CThreadHelper.cpp
+@@ -18,6 +18,9 @@
+ 	!defined(VCMI_HURD) && !defined(VCMI_OPENBSD) && !defined(VCMI_RISCOS)
+ 	#include <sys/prctl.h>
+ #endif
++#ifdef VCMI_RISCOS
++	#include <pthread.h>
++#endif
+ 
+ #ifndef ENABLE_MINIMAL_LIB
+ 	#include <tbb/task_arena.h>
+@@ -92,7 +95,12 @@ void setThreadName(const std::string &name)
+ #elif defined(VCMI_HAIKU)
+ 	rename_thread(find_thread(NULL), name.c_str());
+ #elif defined(VCMI_RISCOS)
+-	// UnixLib threads have no names: the name is only used for logging
++	// UnixLib names threads (MWC shows a worker thread's name in !Cores and
++	// *MWCInfo, 15 characters): the part after the last "::" fits best
++	{
++		std::string shortName = name.substr(name.rfind("::") == std::string::npos ? 0 : name.rfind("::") + 2);
++		pthread_setname_np(pthread_self(), shortName.substr(0, 15).c_str());
++	}
+ #elif defined(VCMI_UNIX)
+ 	prctl(PR_SET_NAME, name.c_str(), 0, 0, 0);
+ #else
+diff --git a/riscos/riscos_platform.cpp b/riscos/riscos_platform.cpp
+index 5b905e7..464cbbb 100644
+--- a/riscos/riscos_platform.cpp
++++ b/riscos/riscos_platform.cpp
+@@ -27,8 +27,72 @@
+ const char * const __dynamic_da_name = "VCMI Heap";
+ int __dynamic_da_max_size = 128 * 1024 * 1024;
+ 
++// --- MWC (MultiWorkerCores): threads on the other cores ----------------------
++namespace
++{
++struct MwcChoice
++{
++	int workers = 0;     // worker cores to use (0: none)
++	bool loops = false;  // parallel_for helpers on them
++	std::string description;
++};
++
++const char * variable(const char * name)
++{
++	const char * v = std::getenv(name);
++	return (v && *v) ? v : nullptr;
++}
++
++const MwcChoice & mwcChoice()
++{
++	static const MwcChoice choice = []
++	{
++		MwcChoice c;
++		// MWC sets these while it is loaded (MWC$Cores is its worker cores + 1)
++		const char * version = variable("MWC$Version");
++		const char * level = variable("MWC$Level");
++		const char * cores = variable("MWC$Cores");
++		const char * off = variable("VCMI$MWC");
++		int workers = cores ? std::atoi(cores) - 1 : 0;
++		if(!level)
++			c.description = "MWC not loaded: one core";
++		else if(off && std::strcmp(off, "0") == 0)
++			c.description = std::string("MWC ") + (version ? version : "") + " loaded, but VCMI$MWC is 0: one core";
++		else if(workers < 1)
++			c.description = std::string("MWC ") + (version ? version : "") + " loaded with no worker cores: one core";
++		else
++		{
++			c.workers = workers;
++			const char * loops = variable("VCMI$MWCLoops");
++			c.loops = !(loops && std::strcmp(loops, "0") == 0);
++			c.description = std::string("MWC ") + (version ? version : "") + ": the computer players' threads" +
++				(c.loops ? " and parallel loops" : "") + " on " + std::to_string(workers) + " worker core" +
++				(workers == 1 ? "" : "s") + (c.loops ? "" : " (VCMI$MWCLoops is 0: loops on one core)");
++		}
++		return c;
++	}();
++	return choice;
++}
++}
++
++extern "C" int riscos_mwc_pool(void)
++{
++	return mwcChoice().workers > 0;
++}
++
++extern "C" int riscos_mwc_loop_threads(void)
++{
++	const MwcChoice & c = mwcChoice();
++	return c.loops ? c.workers : 0;
++}
++
+ namespace riscos
+ {
++std::string mwcDescription()
++{
++	return mwcChoice().description;
++}
++
+ void initOutput()
+ {
+ 	const char * log = std::getenv("VCMI$Log");
+diff --git a/riscos/riscos_platform.h b/riscos/riscos_platform.h
+index 9aad7d5..a8f4a3e 100644
+--- a/riscos/riscos_platform.h
++++ b/riscos/riscos_platform.h
+@@ -37,6 +37,14 @@ void framePoll();
+ /// Called by SDL_mixer each time it has mixed a block of sound (the sound
+ /// thread). Only counts, for the log.
+ void soundMixed();
++
++/// MWC (other cores): what VCMI does with them, for the log. Decided once:
++/// with MWC loaded and VCMI$MWC not 0, the task threads (the computer
++/// players' turns) ask for the worker cores, and unless VCMI$MWCLoops is 0
++/// parallel_for shares its pieces with a helper thread on each worker core
++/// (riscos/tbb/tbbshim.h asks riscos_mwc_pool and riscos_mwc_loop_threads).
++/// Without MWC, everything runs on core 0 as before.
++std::string mwcDescription();
+ }
+ 
+ #endif
+diff --git a/riscos/riscos_sound.cpp b/riscos/riscos_sound.cpp
+index 6dcf967..8cca557 100644
+--- a/riscos/riscos_sound.cpp
++++ b/riscos/riscos_sound.cpp
+@@ -19,6 +19,7 @@
+ #include <chrono>
+ #include <mutex>
+ #include <thread>
++#include <pthread.h>
+ #include <vector>
+ 
+ #if defined(__riscos) && !defined(FAKE_SSB)
+@@ -189,7 +190,8 @@ std::atomic<bool> running{false};
+ std::atomic<bool> started{false};
+ std::atomic_flag busy = ATOMIC_FLAG_INIT;
+ std::atomic<long long> lastPollMs{0};
+-std::thread feeder;
++pthread_t feeder;
++bool feederStarted = false;
+ std::atomic<bool> stopFeeder{false};
+ std::vector<unsigned char> block(BLOCK_BYTES);
+ 
+@@ -283,14 +285,27 @@ bool soundStart(std::string & why)
+ 	running = true;
+ 	pumpAs(SoundCaller::Other);
+ 	stopFeeder = false;
+-	feeder = std::thread([]
++	// The feeder stays on core 0 (even with UnixLib$MWC set): every one of
++	// its calls is a SharedSoundBuffer SWI, which a worker core would only
++	// pass back to core 0.
+ 	{
+-		while(!stopFeeder.load())
++		pthread_attr_t attr;
++		pthread_attr_init(&attr);
++#ifdef __riscos
++		pthread_attr_setmwc_np(&attr, 0);
++#endif
++		feederStarted = pthread_create(&feeder, &attr, [](void *) -> void *
+ 		{
+-			pumpAs(SoundCaller::Thread);
+-			std::this_thread::sleep_for(std::chrono::milliseconds(THREAD_SLEEP_MS));
+-		}
+-	});
++			pthread_setname_np(pthread_self(), "VCMI sound");
++			while(!stopFeeder.load())
++			{
++				pumpAs(SoundCaller::Thread);
++				std::this_thread::sleep_for(std::chrono::milliseconds(THREAD_SLEEP_MS));
++			}
++			return nullptr;
++		}, nullptr) == 0;
++		pthread_attr_destroy(&attr);
++	}
+ 	return true;
+ }
+ 
+@@ -299,8 +314,9 @@ void soundStop()
+ 	if(!running.load())
+ 		return;
+ 	stopFeeder = true;
+-	if(feeder.joinable())
+-		feeder.join();
++	if(feederStarted)
++		pthread_join(feeder, nullptr);
++	feederStarted = false;
+ 	while(busy.test_and_set(std::memory_order_acquire)) // a pump in another thread
+ 		std::this_thread::yield();
+ 	running = false;
+diff --git a/riscos/tbb/tbbshim.h b/riscos/tbb/tbbshim.h
+index 119811d..d5027fb 100644
+--- a/riscos/tbb/tbbshim.h
++++ b/riscos/tbb/tbbshim.h
+@@ -1,14 +1,23 @@
+ /*
+  * tbbshim.h, part of the RISC OS port of VCMI
+  *
+- * A stand-in for the parts of oneTBB that VCMI uses. RISC OS 5 gives a
+- * program one core; PThreadTicker time-slices its threads. So:
+- *  - parallel_for / parallel_reduce / parallel_invoke run serially in the
+- *    calling thread (max_concurrency() is 1, current_thread_index() is 0);
++ * A stand-in for the parts of oneTBB that VCMI uses. RISC OS 5 runs a
++ * program on one core, where PThreadTicker time-slices its threads; with MWC
++ * loaded, threads can also run on the other cores (riscos_platform.cpp says
++ * how many and whether VCMI$MWC allows it). So:
++ *  - parallel_for runs serially in the calling thread when there are no
++ *    other cores (max_concurrency() is 1, current_thread_index() is 0). With
++ *    MWC, its pieces are shared between the calling thread and a team of
++ *    helper threads on the worker cores (max_concurrency() is the team plus
++ *    one; current_thread_index() is 0 in the caller, 1.. in the helpers).
++ *    A parallel_for inside a piece runs serially. parallel_reduce and
++ *    parallel_invoke always run serially;
+  *  - task_group / task_arena run their work on real threads, because VCMI's
+- *    AI does blocking waits and needs at least 4 workers (lib/AsyncRunner.h);
++ *    AI does blocking waits and needs at least 4 workers (lib/AsyncRunner.h).
++ *    With MWC those threads ask for the worker cores: they run the AI's turns;
+  *  - the concurrent containers take a mutex; concurrent_hash_map has one
+  *    recursive lock per map, held by an accessor until it is released.
++ * Without MWC everything behaves as before.
+  *
+  * This program is free software; you can redistribute it and/or modify
+  * it under the terms of the GNU General Public License as published by
+@@ -30,6 +39,11 @@
+ #include <queue>
+ #include <list>
+ #include <atomic>
++#include <algorithm>
++#include <cstdio>
++#include <exception>
++#include <system_error>
++#include <pthread.h>
+ namespace tbb {
+ template<typename T> class blocked_range {
+ 	T b_, e_; std::size_t g_;
+@@ -52,44 +66,215 @@ public:
+ 	bool empty() const { return r_.empty() || c_.empty(); }
+ };
+ struct auto_partitioner {}; struct simple_partitioner {}; struct static_partitioner {};
++
++// The RISC OS port says how many threads may run on other cores (MWC);
++// weak, so the host build (and tests) need not define them.
++extern "C" int riscos_mwc_pool(void) __attribute__((weak));          // 1: task threads on worker cores
++extern "C" int riscos_mwc_loop_threads(void) __attribute__((weak));  // helpers for parallel_for (0: serial)
++extern "C" int pthread_attr_setmwc_np(pthread_attr_t * attr, int on) __attribute__((weak));
++
+ // Between pieces of a parallel_for, the RISC OS port tops the sound up
+-// (riscos_progress.h): the AI spends most of its turn in these loops.
++// (riscos_progress.h): the AI spends most of its turn in these loops. Not on
++// a worker core: there every SWI goes to core 0, which feeds the sound itself.
+ extern "C" void riscos_progress_hook(void) __attribute__((weak));
+-inline void progress() { if(riscos_progress_hook) riscos_progress_hook(); }
++namespace detail {
++inline thread_local bool onWorkerCore = false; // this thread asked for a worker core
++inline thread_local int teamSlot = 0;          // current_thread_index()
++inline thread_local bool inPiece = false;      // inside a piece run by the team
++}
++inline void progress() { if(riscos_progress_hook && !detail::onWorkerCore) riscos_progress_hook(); }
+ inline void progressEvery64() { static thread_local unsigned n = 0; if((++n & 63) == 0) progress(); }
+ 
++namespace detail {
++// Starts a thread running fn(arg), on a worker core if asked (and MWC is
++// there: UnixLib ignores the request otherwise), named for !Cores.
++inline bool startThread(pthread_t & t, void * (*fn)(void *), void * arg, bool worker, const char * name)
++{
++	pthread_attr_t a;
++	if(pthread_attr_init(&a) != 0)
++		return false;
++	if(worker && pthread_attr_setmwc_np)
++		pthread_attr_setmwc_np(&a, 1);
++	bool ok = pthread_create(&t, &a, fn, arg) == 0;
++	pthread_attr_destroy(&a);
++	if(ok && name)
++		pthread_setname_np(t, name);
++	return ok;
++}
++
++// The team that shares parallel_for's pieces with the calling thread. Made
++// once, at the first question about it, and kept to the end (its threads end
++// with the program). Its size never changes, so max_concurrency() stays the
++// same all the program long.
++class team {
++	struct job {
++		const std::function<void(std::size_t)> * run;
++		std::size_t count;
++		std::atomic<std::size_t> next{0};
++		std::size_t finished = 0, users = 0;  // under team::m
++		std::atomic<bool> failed{false};
++		std::exception_ptr error;             // under team::m
++	};
++	std::mutex m;
++	std::condition_variable work, done;
++	std::deque<job *> jobs;
++	int helpers = 0;
++
++	struct start { team * t; int slot; };
++	static void * entry(void * p)
++	{
++		start s = *static_cast<start *>(p);
++		delete static_cast<start *>(p);
++		s.t->helperLoop(s.slot);
++		return nullptr;
++	}
++	void runPiece(job & j, std::size_t i)
++	{
++		if(!j.failed.load(std::memory_order_relaxed))
++		{
++			bool was = inPiece;
++			inPiece = true;
++			try { (*j.run)(i); }
++			catch(...)
++			{
++				std::lock_guard l(m);
++				if(!j.error) j.error = std::current_exception();
++				j.failed = true;
++			}
++			inPiece = was;
++		}
++		std::lock_guard l(m);
++		if(++j.finished == j.count) done.notify_all();
++	}
++	void helperLoop(int slot)
++	{
++		teamSlot = slot;
++		onWorkerCore = true;
++		std::unique_lock l(m);
++		for(;;)
++		{
++			work.wait(l, [&] { return !jobs.empty(); });
++			job * j = jobs.front();
++			++j->users;
++			l.unlock();
++			std::size_t i;
++			while((i = j->next.fetch_add(1)) < j->count)
++				runPiece(*j, i);
++			l.lock();
++			if(!jobs.empty() && jobs.front() == j)
++				jobs.pop_front(); // every piece is taken
++			if(--j->users == 0) done.notify_all();
++		}
++	}
++	team()
++	{
++		int n = riscos_mwc_loop_threads ? riscos_mwc_loop_threads() : 0;
++		for(int i = 1; i <= n; ++i)
++		{
++			char name[16];
++			std::snprintf(name, sizeof(name), "VCMI loops %d", i % 100);
++			pthread_t t;
++			if(!startThread(t, entry, new start{this, i}, true, name))
++				break;
++			pthread_detach(t);
++			helpers = i;
++		}
++	}
++public:
++	static team & get() { static team * t = new team; return *t; } // never destroyed
++	int size() const { return helpers + 1; }
++	// Runs run(0) .. run(count - 1), shared with the team when there is one;
++	// returns when all have finished, rethrowing the first exception.
++	void run(std::size_t count, const std::function<void(std::size_t)> & run, bool hook)
++	{
++		if(helpers == 0 || inPiece || count < 2)
++		{
++			for(std::size_t i = 0; i < count; ++i) { run(i); if(hook) progress(); }
++			return;
++		}
++		job j; j.run = &run; j.count = count;
++		{ std::lock_guard l(m); jobs.push_back(&j); }
++		work.notify_all();
++		std::size_t i;
++		while((i = j.next.fetch_add(1)) < count)
++		{
++			runPiece(j, i);
++			if(hook) progress();
++		}
++		std::unique_lock l(m);
++		auto it = std::find(jobs.begin(), jobs.end(), &j);
++		if(it != jobs.end()) jobs.erase(it);
++		done.wait(l, [&] { return j.finished == j.count && j.users == 0; });
++		if(j.error) std::rethrow_exception(j.error);
++	}
++};
++}
++
++namespace this_task_arena {
++	inline int max_concurrency() { return detail::team::get().size(); }
++	inline int current_thread_index() { return detail::teamSlot; }
++}
++
+ template<typename Range, typename Body> void parallel_for(const Range & r, const Body & b) { if(!r.empty()) b(r); progress(); }
+ // A blocked_range goes in at most 16 pieces (at least the grain size each),
+ // so per-pixel loops don't become a call per pixel.
+ template<typename T, typename Body> void parallel_for(const blocked_range<T> & r, const Body & b)
+ {
++	if(r.empty())
++		return;
+ 	std::size_t g = r.grainsize() ? r.grainsize() : 1;
+ 	if((r.size() + 15) / 16 > g)
+ 		g = (r.size() + 15) / 16;
+-	for(T i = r.begin(); i < r.end();)
+-	{
++	std::size_t n = (r.size() + g - 1) / g;
++	const std::function<void(std::size_t)> piece = [&](std::size_t k) {
++		T i = static_cast<T>(r.begin() + k * g);
+ 		T e = (static_cast<std::size_t>(r.end() - i) > g) ? static_cast<T>(i + g) : r.end();
+ 		b(blocked_range<T>(i, e, g));
+-		progress();
+-		i = e;
+-	}
++	};
++	detail::team::get().run(n, piece, true);
+ }
+ template<typename Range, typename Body, typename P, typename = std::enable_if_t<!std::is_integral_v<Range>>>
+ void parallel_for(const Range & r, const Body & b, P &&) { parallel_for(r, b); }
+ template<typename Index, typename F, typename = std::enable_if_t<std::is_integral_v<Index>>>
+-void parallel_for(Index first, Index last, const F & f) { for(Index i = first; i < last; ++i) { f(i); progressEvery64(); } }
++void parallel_for(Index first, Index last, Index step, const F & f)
++{
++	if(!(first < last) || step <= 0)
++		return;
++	std::size_t count = static_cast<std::size_t>((last - first + step - 1) / step);
++	if(detail::team::get().size() == 1 || detail::inPiece || count < 2)
++	{
++		for(Index i = first; i < last; i += step) { f(i); progressEvery64(); }
++		return;
++	}
++	std::size_t g = (count + 15) / 16;
++	std::size_t n = (count + g - 1) / g;
++	const std::function<void(std::size_t)> piece = [&](std::size_t k) {
++		std::size_t e = std::min(count, (k + 1) * g);
++		for(std::size_t i = k * g; i < e; ++i) f(static_cast<Index>(first + static_cast<Index>(i) * step));
++	};
++	detail::team::get().run(n, piece, true);
++}
+ template<typename Index, typename F, typename = std::enable_if_t<std::is_integral_v<Index>>>
+-void parallel_for(Index first, Index last, Index step, const F & f) { for(Index i = first; i < last; i += step) { f(i); progressEvery64(); } }
++void parallel_for(Index first, Index last, const F & f) { parallel_for(first, last, Index(1), f); }
+ template<typename Range, typename Value, typename Func, typename Reduction>
+ Value parallel_reduce(const Range & r, const Value & identity, const Func & f, const Reduction &) { return r.empty() ? identity : f(r, identity); }
+ 
+ template<typename... F> void parallel_invoke(F &&... f) { (f(), ...); }
+ 
+ namespace detail {
+-// Thread pool shared by every task_arena/task_group. Workers start on demand.
++// Thread pool shared by every task_arena/task_group. Workers start on demand;
++// with MWC they ask for the worker cores.
+ class pool {
+ 	std::mutex m; std::condition_variable cv; std::deque<std::function<void()>> q;
+-	std::vector<std::thread> workers; std::size_t idle = 0; bool stop = false;
++	std::vector<pthread_t> workers; std::size_t idle = 0; bool stop = false;
++	static void * entry(void * p)
++	{
++		pool * self = static_cast<pool *>(p);
++		onWorkerCore = self->onWorkers();
++		self->loop();
++		return nullptr;
++	}
++	static bool onWorkers() { static const bool w = riscos_mwc_pool && riscos_mwc_pool(); return w; }
+ 	void loop() {
+ 		std::unique_lock l(m);
+ 		for(;;) {
+@@ -105,10 +290,19 @@ public:
+ 		std::lock_guard l(m);
+ 		q.push_back(std::move(f));
+ 		// a new worker whenever none is idle, so blocked tasks never starve queued ones
+-		if(idle < q.size() || workers.size() < minWorkers) workers.emplace_back([this]{ loop(); });
++		if(idle < q.size() || workers.size() < minWorkers)
++		{
++			char name[16];
++			std::snprintf(name, sizeof(name), "VCMI tasks %u", static_cast<unsigned>(workers.size() + 1) % 1000);
++			pthread_t t;
++			if(startThread(t, entry, this, onWorkers(), name))
++				workers.push_back(t);
++			else if(workers.empty())
++				throw std::system_error(EAGAIN, std::generic_category(), "tbb stand-in: no thread");
++		}
+ 		cv.notify_one();
+ 	}
+-	~pool() { { std::lock_guard l(m); stop = true; } cv.notify_all(); for(auto & t : workers) t.join(); }
++	~pool() { { std::lock_guard l(m); stop = true; } cv.notify_all(); for(auto & t : workers) pthread_join(t, nullptr); }
+ };
+ }
+ class task_handle { public: std::function<void()> f; };
+@@ -135,15 +329,11 @@ public:
+ 	template<typename F> auto execute(F && f) { return f(); }
+ 	int max_concurrency() const { return n_; }
+ };
+-namespace this_task_arena {
+-	inline int max_concurrency() { return 1; }
+-	inline int current_thread_index() { return 0; }
+-}
+ class global_control {
+ public:
+ 	enum parameter { max_allowed_parallelism, thread_stack_size };
+ 	global_control(parameter, std::size_t) {}
+-	static std::size_t active_value(parameter p) { return p == max_allowed_parallelism ? 1 : 0; }
++	static std::size_t active_value(parameter p) { return p == max_allowed_parallelism ? std::size_t(this_task_arena::max_concurrency()) : 0; }
+ };
+ 
+ template<typename T, typename A = std::allocator<T>> class concurrent_vector {
+@@ -157,11 +347,15 @@ public:
+ 	iterator push_back(const T & v) { std::lock_guard l(m); d.push_back(v); return d.end() - 1; }
+ 	iterator push_back(T && v) { std::lock_guard l(m); d.push_back(std::move(v)); return d.end() - 1; }
+ 	template<typename... Args> iterator emplace_back(Args &&... a) { std::lock_guard l(m); d.emplace_back(std::forward<Args>(a)...); return d.end() - 1; }
+-	void clear() { d.clear(); } size_type size() const { return d.size(); } bool empty() const { return d.empty(); }
++	// Elements never move (a deque), so a reference stays good after the
++	// lock: only finding it has to wait for a push_back in another thread.
++	void clear() { std::lock_guard l(m); d.clear(); }
++	size_type size() const { std::lock_guard l(m); return d.size(); }
++	bool empty() const { std::lock_guard l(m); return d.empty(); }
+ 	void reserve(size_type) {}
+-	T & operator[](size_type i) { return d[i]; } const T & operator[](size_type i) const { return d[i]; }
+-	T & at(size_type i) { return d.at(i); } const T & at(size_type i) const { return d.at(i); }
+-	T & back() { return d.back(); } T & front() { return d.front(); }
++	T & operator[](size_type i) { std::lock_guard l(m); return d[i]; } const T & operator[](size_type i) const { std::lock_guard l(m); return d[i]; }
++	T & at(size_type i) { std::lock_guard l(m); return d.at(i); } const T & at(size_type i) const { std::lock_guard l(m); return d.at(i); }
++	T & back() { std::lock_guard l(m); return d.back(); } T & front() { std::lock_guard l(m); return d.front(); }
+ 	iterator begin() { return d.begin(); } iterator end() { return d.end(); }
+ 	const_iterator begin() const { return d.begin(); } const_iterator end() const { return d.end(); }
+ 	void resize(size_type n) { d.resize(n); }
+-- 
+2.43.0
+

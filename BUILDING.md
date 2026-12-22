@@ -28,6 +28,12 @@ tests/present/run.sh    # presenter against a simple reference, ASan/UBSan
 tests/sound/run.sh      # sound feeding into a simulated SharedSoundBuffer, ASan/UBSan and TSan
 ```
 
+`tests/tbbshim/run.sh` builds its test as on one core and as with MWC
+(`-DTEAM`). `tests/tbbshim/build-riscos.sh` builds it for RISC OS
+(`work/tbbtest/tbbtest,ff8`): run it on the machine with MWC loaded, with
+`VCMI$MWCLoops 0` and with `VCMI$MWC 0`; it prints which cores its loops
+and a task ran on, and how long a heavy loop took.
+
 `build/ci.sh` does all of that (without innoextract) from a clean clone and
 runs the tests: the build on GitHub.
 
